@@ -1,0 +1,366 @@
+---
+title: "Volatility Persistence and Financial Risk Modeling in the S&P 500"
+subtitle: "A Quantitative Comparison of OLS, WLS, and Robust M‑Estimation"
+author: "Marks Guo"
+date: "2026-05-01"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    latex_engine: xelatex
+    fig_crop: false
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+library(tidyverse)
+library(quantmod)
+library(lubridate)
+library(car)
+library(caret)
+library(MASS)
+library(broom)
+library(kableExtra)
+library(gt)
+
+# Professional theme for all plots
+theme_set(theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"),
+        plot.subtitle = element_text(color = "grey40"),
+        plot.caption = element_text(color = "grey50", face = "italic")))
+```
+
+## Executive Summary
+
+**Objective** – Test whether past volatility and returns predict future financial risk using daily SPY returns (2007–2026, n = 4,861).
+
+**Approach** – Compare OLS, Weighted Least Squares (WLS), and robust M‑estimation; validate with train/test split (70/30) and AIC.
+
+**Key Finding** – Volatility persistence is statistically robust across all methods, but out‑of‑sample predictive power is weak (test MSE = 1.2e‑7). Lagged returns add no meaningful explanatory value.
+
+**Practical Implication** – Recent market conditions inform near‑term risk, but simple linear models are insufficient for precise forecasting. Supports dynamic risk frameworks (e.g., GARCH) over static variance assumptions
+
+```{r}
+# Key Results Dashboard
+data.frame(
+  Metric = c("Observations", "Time Period", "Asset", "Best Predictor", 
+             "Best Model (Fit)", "Out-of-Sample MSE", "Main Finding"),
+  Value = c("4,861", "2007-2026", "SPY (S&P 500)", "Lagged Volatility", 
+            "WLS (β = 0.39)", "1.2e-07", "Volatility clustering robust across methods")
+) %>%
+  gt() %>%
+  tab_header(title = "Project Summary", subtitle = "Key Metrics at a Glance") %>%
+  cols_width(everything() ~ px(250)) %>%
+  tab_style(style = cell_text(weight = "bold"), locations = cells_body(columns = 1))
+```
+
+
+## 1. Data & Variable Construction
+
+```{r, include=FALSE}
+options(scipen = 999)
+options(digits = 4)
+
+getSymbols("SPY", src = "yahoo")
+```
+
+Daily adjusted closing prices for SPY (S&P 500 ETF) were sourced from Yahoo Finance (2007-2026, n = 4,861 observations after lagging).
+
+### Variable Construction
+
+Daily returns were computed as the percentage change in adjusted closing prices, $r_t = \frac{P_t - P_{t-1}}{P_{t-1}}$. Financial risk was proxied by squared returns, $r_t^2$, which capture the magnitude of price movements regardless of direction and are commonly used as an approximation to time-varying variance.
+
+
+
+```{r}
+returns <- dailyReturn(Cl(SPY))
+
+
+data <- data.frame(
+  date = index(returns),
+  return = as.numeric(returns)
+)
+
+data <- data %>%
+  arrange(date) %>%
+  mutate(
+    risk = return^2
+  )
+
+data <- data %>%
+  mutate(
+    lag_risk = lag(risk, 1),
+    lag_return = lag(return, 1)
+  ) %>%
+  drop_na()
+```
+
+
+## Exploratory Analysis
+
+```{r}
+ggplot(data, aes(x = date, y = risk)) +
+  geom_line(alpha = 0.6, color = "steelblue", size = 0.4) +
+  geom_vline(xintercept = as.Date(c("2008-09-15", "2020-03-11")),
+             linetype = "dashed", color = "red", alpha = 0.4) +
+  annotate("text", x = as.Date("2008-09-15"), y = max(data$risk) * 0.9,
+           label = "2008 Crisis", angle = 90, hjust = .9, size = 3.5) +
+  annotate("text", x = as.Date("2020-03-11"), y = max(data$risk) * 0.9,
+           label = "COVID", angle = 90, hjust = .7, size = 3.5) +
+  labs(title = "Volatility Clustering in SPY Daily Returns",
+       subtitle = "Squared returns as risk proxy | 2007-2026",
+       x = "", y = "Risk (squared return)",
+       caption = "Note: Vertical lines mark major market stress periods") +
+  theme(plot.caption = element_text(hjust = 0))
+```
+
+A plot of risk over time shows clear volatility clustering, where periods of high variability tend to follow each other. This motivates the use of lagged variables in modeling volatility dynamics.
+
+Large spikes in risk occur around 2008, 2020, and more recent years. These correspond to periods of major market stress. The 2008 spike reflects the global financial crisis, where asset prices experienced extreme fluctuations. The 2020 spike is associated with the COVID-19 pandemic, which caused sudden and severe market uncertainty. More recent spikes likely reflect ongoing macroeconomic uncertainty, including inflation concerns and interest rate changes. 
+
+
+## 2. Model Framework
+
+### 2.1 Baseline OLS
+
+We begin by estimating a simple linear regression model relating current risk to its lagged value:
+
+$$
+r_t^2 = \beta_0 + \beta_1 r_{t-1}^2 + \epsilon_t
+$$
+
+```{r}
+model1 <- lm(risk ~ lag_risk, data = data)
+summary(model1)
+```
+
+### Interpretation of Results
+
+Lagged risk is positive (β = 0.254, p < 0.001), confirming volatility persistence. The R² of 0.065 is typical for noisy financial data, indicating that past volatility explains only a small fraction of future risk.
+
+
+### 2.2 Model Diagnostics & Assumption Violations
+
+```{r}
+library(patchwork)
+
+p1 <- ggplot(data.frame(fitted = fitted(model1), resid = residuals(model1)),
+       aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.3, size = 0.8) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  labs(title = "Residuals vs Fitted", x = "Fitted values", y = "Residuals")
+
+p2 <- ggplot(data.frame(resid = residuals(model1)), aes(sample = resid)) +
+  stat_qq(alpha = 0.3) +
+  stat_qq_line(color = "red") +
+  labs(title = "Normal Q-Q Plot", x = "Theoretical", y = "Sample")
+
+p3 <- ggplot(data.frame(cooks = cooks.distance(model1)),
+       aes(x = seq_along(cooks), y = cooks)) +
+  geom_line(alpha = 0.5) +
+  coord_cartesian(ylim = quantile(cooks.distance(model1), c(0, 0.99))) +
+  labs(title = "Cook's Distance", x = "Observation", y = "Distance")
+
+p1 
+p2  
+p3
+```
+**Key violations detected:**
+- **Heteroscedasticity**: Residual spread increases with fitted values (left plot)
+- **Non‑normality**: Heavy tails in Q‑Q plot (center plot)  
+- **Influential points**: Small number of observations with high Cook's distance (right plot)
+
+These violations motivate WLS (for heteroscedasticity) and robust M‑estimation (for outliers).
+
+
+```{r}
+acf(residuals(model1), main = "ACF of Residuals")
+```
+
+Residual autocorrelation persists at multiple lags (ACF plot), further violating the independence assumption and suggesting model misspecification.
+
+
+### 2.3 Extended Model with Lagged Returns
+
+
+$$
+r_t^2 = \beta_0 + \beta_1 r_{t-1}^2 + \beta_2 r_{t-1} + \epsilon_t
+$$
+
+
+```{r}
+model2 <- lm(risk ~ lag_risk + lag_return, data = data)
+summary(model2)
+```
+
+Lagged returns are statistically significant (β = -0.006, p < 0.001) but the coefficient magnitude is negligible. The lagged risk coefficient remains largely unchanged (0.256 vs 0.254), confirming that volatility persistence is driven by past volatility, not returns.
+
+> **Note**: With n > 4,800, even tiny effects achieve statistical significance. Focus is on effect size, not p‑values.
+
+### Model Comparison
+
+```{r}
+AIC(model1, model2)
+```
+
+AIC favors the extended model but the improvement is marginal (ΔAIC = -71), indicating limited practical benefit from adding lagged returns.
+
+### Model Validation (Train/Test Split)
+
+```{r}
+set.seed(123)
+trainIndex <- createDataPartition(data$risk, p = 0.7, list = FALSE)
+
+train <- data[trainIndex, ]
+test  <- data[-trainIndex, ]
+
+model_train <- lm(risk ~ lag_risk + lag_return, data = train)
+
+pred <- predict(model_train, newdata = test)
+
+mean((test$risk - pred)^2)
+
+ggplot(data.frame(actual = test$risk, predicted = pred),
+       aes(x = actual, y = predicted)) +
+  geom_point(alpha = 0.4) +
+  geom_abline(slope = 1, intercept = 0) +
+  labs(title = "Predicted vs Actual Risk (Test Set)",
+       x = "Actual",
+       y = "Predicted")
+```
+
+To assess potential overfitting, the model was evaluated using a training and test split, where the model was fit on 70% of the data and evaluated on the remaining 30%. The test mean squared error (MSE) of approximately 0.00000012 measures the average squared difference between predicted and actual risk values on unseen data.
+
+Although this value appears numerically small, this is primarily because the response variable (squared returns) is itself very small in magnitude. A more meaningful assessment comes from the predicted vs. actual plot, where predictions show only a weak alignment with the 45-degree line. This indicates that while the model captures general patterns in volatility, it performs poorly at predicting the magnitude of risk, particularly during high-volatility periods.
+
+This suggests that the model has limited out-of-sample predictive power and does not overfit in the traditional sense, but rather underfits the complexity of financial volatility. Increasing model complexity (for example, adding lagged returns) produces only modest improvements, illustrating the bias-variance tradeoff: more flexible models do not substantially reduce prediction error because the underlying process is highly noisy and difficult to predict.
+
+Overall, this analysis shows that past volatility contains some predictive signal, but the signal is weak, and simple linear models are insufficient for accurate forecasting of financial risk.
+
+
+### Addressing Heteroscedasticity: Weighted Least Squares
+
+To address the violation of constant variance observed in the baseline OLS model, we estimate a Weighted Least Squares (WLS) model. Since OLS remains unbiased but inefficient in the presence of heteroscedasticity, WLS is used to improve the efficiency of parameter estimation by giving less weight to high-variance observations. This makes WLS particularly appropriate in this setting, where variance appears to increase during periods of high volatility.
+
+WLS minimizes a weighted sum of squared residuals using weights constructed as a proxy for error variance based on OLS fitted values.
+
+```{r}
+# Variance proxy using fitted values
+weights <- 1 / fitted(model1)
+
+# WLS model
+model_wls <- lm(risk ~ lag_risk, data = data, weights = weights)
+
+summary(model_wls)
+```
+
+```{r}
+data.frame(
+  Model = c("OLS", "WLS"),
+  `Lagged Risk Coefficient` = c(0.254, 0.388),
+  `Std. Error` = c(0.014, 0.031)
+) %>%
+  gt() %>%
+  tab_header(title = "Table: OLS vs WLS Comparison") %>%
+  tab_style(style = cell_text(weight = "bold"), locations = cells_body(columns = 1, rows = 2))
+```
+
+
+The WLS estimates show that lagged risk remains a statistically significant predictor of current risk. The estimated coefficient increases from approximately 0.25 in the OLS model to approximately 0.39 under WLS, suggesting a stronger persistence of volatility once heteroscedasticity is accounted for.
+
+The higher coefficient under WLS suggests OLS may attenuate volatility persistence due to unequal variance across observations.
+
+```{r}
+ggplot(data.frame(fitted = fitted(model_wls), resid = residuals(model_wls)),
+       aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0) +
+  labs(title = "WLS: Residuals vs Fitted Values",
+       x = "Fitted values",
+       y = "Residuals")
+
+ggplot(data.frame(resid = residuals(model_wls)), aes(sample = resid)) +
+  stat_qq() +
+  stat_qq_line() +
+  labs(title = "WLS: Normal Q-Q Plot")
+
+ggplot(data.frame(cooks = cooks.distance(model_wls)),
+       aes(x = seq_along(cooks), y = cooks)) +
+  geom_line() +
+  coord_cartesian(ylim = quantile(cooks.distance(model_wls), c(0, 0.99))) +
+  labs(title = "WLS: Cook's Distance (Trimmed View)",
+       x = "Observation",
+       y = "Cook's distance")
+```
+
+Compared to OLS, the residuals vs fitted plot shows a more stable spread of residuals, suggesting reduced impact of heteroscedasticity after weighting. However, departures from normality remain visible in the Q-Q plot, indicating that heavy-tailed behavior is still present. Influence diagnostics also suggest that a small number of observations continue to exert leverage.
+
+### 2.4 Robust M-Estimation (Outlier Sensitivity)
+
+Robust M‑estimation downweights extreme observations to assess whether volatility persistence is driven by outliers.
+
+```{r}
+model_robust <- rlm(risk ~ lag_risk + lag_return, data = data)
+
+summary(model_robust)
+```
+
+The results show that lagged risk remains positive and statistically significant, but the estimated coefficient is smaller (0.103) compared to OLS and WLS estimates. This suggests that part of the volatility persistence captured in earlier models may be driven by extreme market movements.
+
+The coefficient on lagged returns remains small and negative, consistent with earlier findings that return direction has limited explanatory power for future volatility.
+
+Overall, while volatility clustering persists under robust estimation, its magnitude is sensitive to how extreme observations are treated.
+
+```{r}
+ggplot(data.frame(resid = residuals(model_robust)),
+       aes(x = resid)) +
+  geom_histogram(bins = 300) +
+  coord_cartesian(xlim = quantile(residuals(model_robust), c(0.01, 0.99))) +
+  labs(title = "Robust Residuals (Trimmed View)")
+
+ggplot(data.frame(fitted = fitted(model_robust),
+                  resid = residuals(model_robust)),
+       aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.3) +
+  geom_hline(yintercept = 0) +
+  labs(title = "Robust Regression: Residuals vs Fitted",
+       x = "Fitted values",
+       y = "Residuals")
+
+```
+
+The residual distribution remains heavy-tailed, consistent with financial return data (a small number of extreme observations compress the scale of the histogram, so to better visualize the distribution of most residuals, the plot is truncated to exclude extreme values). However, compared to OLS, extreme residual values appear less influential, suggesting that the robust estimator reduces sensitivity to outliers rather than eliminating them. This supports the interpretation that volatility persistence is not driven solely by a small number of extreme observations.
+
+## 3. Conclusion & Practical Implications
+
+Lagged volatility is positively associated with current volatility across all specifications (OLS, WLS, robust M‑estimation), confirming volatility persistence as a robust feature of financial data. However, the estimated strength varies: WLS (β = 0.39) suggests stronger persistence after correcting for heteroscedasticity, while robust estimation (β = 0.10) indicates some of this effect is driven by extreme events.
+
+
+### 3.1 Scope of Conclusions
+
+The analysis provides strong evidence that financial risk exhibits volatility persistence, meaning that high-volatility periods tend to be followed by further high volatility. However, the models do not support reliable short-term prediction of the exact level of future risk. Additionally, no causal interpretation can be made; the results describe statistical association rather than a structural mechanism driving market behavior.
+
+### Practical relevance of the results
+
+In practical terms, these findings are relevant for risk management and financial decision-making. The presence of volatility clustering implies that risk is time-varying rather than constant, so recent market conditions contain useful information about near-term uncertainty. As a result, risk measures such as portfolio volatility estimates, Value-at-Risk, and margin requirements should be updated dynamically rather than assuming stable variance over time. In particular, these results support the common industry practice of using recent volatility as an input into risk models, while also highlighting the limitations of relying on simple historical relationships for precise forecasting.
+
+At the same time, the weak predictive power of the models suggests that these patterns are not strong enough to support precise forecasting or short-term trading strategies based solely on past volatility or returns. 
+
+For someone making decisions, this means:
+- You should pay attention to recent market conditions when thinking about risk
+- But you should not rely on simple models like this to make precise predictions or trading decisions
+
+- **For recruiters**: This project demonstrates competency with time series, robust estimation, model validation, and communicating statistical results to non-technical audiences.
+
+### 3.2 Limitations & Future Work
+
+A key limitation is that the models used are linear and relatively simple compared to the known structure of financial time series. In particular, they do not explicitly model conditional heteroscedasticity or long memory effects. Additionally, squared returns are a noisy proxy for true volatility and may amplify extreme observations. Additionally, the linear functional form may be restrictive, as financial volatility processes are often nonlinear and may not be well captured by simple regression structures.
+
+Future improvements could include more specialized volatility models that explicitly account for time-varying variance dynamics and better capture the structure of financial risk.
+
+**Immediate next step**: Implement a GARCH(1,1) model to explicitly capture conditional heteroscedasticity, which would provide a more appropriate benchmark than linear regression.
